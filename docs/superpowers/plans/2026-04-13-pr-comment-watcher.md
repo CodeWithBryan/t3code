@@ -635,7 +635,7 @@ export interface PrWatcherTurnContext {
   readonly owner: string;
   readonly repo: string;
   readonly cwd: string;
-  readonly commentMap: Map<number, { type: "review" | "issue"; threadNodeId?: string }>;
+  readonly commentMap: Map<number, { type: "review" | "issue"; commentNodeId?: string }>;
 }
 
 export interface PrCommentWatcherShape {
@@ -795,8 +795,16 @@ const makePrCommentWatcher = Effect.gen(function* () {
 
     // Build comment map for PrResponseReactor
     const commentMap = new Map<number, { type: "review" | "issue"; threadNodeId?: string }>();
+    // NOTE: c.nodeId is a PullRequestReviewComment node ID, NOT a PullRequestReviewThread node ID.
+    // The resolveReviewThread mutation needs the thread node ID.
+    // To get it, we need a GraphQL query mapping comment → parent thread.
+    // Add a helper that fetches review threads via GraphQL:
+    //   query { repository(owner:"o",name:"r") { pullRequest(number:N) { reviewThreads(first:100) {
+    //     nodes { id isResolved comments(first:1) { nodes { databaseId } } } } } } }
+    // Then build a Map<commentDatabaseId, threadNodeId> and use it here.
+    // For now, store comment nodeId and resolve lazily in PrResponseReactor.
     for (const c of input.newReviewComments) {
-      commentMap.set(c.id, { type: "review", threadNodeId: c.nodeId });
+      commentMap.set(c.id, { type: "review", commentNodeId: c.nodeId });
     }
     for (const c of input.newIssueComments) {
       commentMap.set(c.id, { type: "issue" });
@@ -1115,9 +1123,6 @@ const makePrResponseReactor = Effect.gen(function* () {
   const prCommentWatcher = yield* PrCommentWatcher;
   const orchestrationEngine = yield* OrchestrationEngineService;
 
-  // Adapt to actual makeDrainableWorker signature (takes processing function, returns { enqueue, drain })
-  const { enqueue, drain } = yield* makeDrainableWorker(processCompletedTurn);
-
   const processCompletedTurn = Effect.fn("processCompletedTurn")(function* (event: ProviderRuntimeEvent) {
     // 1. Check if this thread has an active PR watcher turn via threadId
     //    ProviderRuntimeTurnCompletedEvent has threadId but NOT commandId or responseText.
@@ -1147,11 +1152,22 @@ const makePrResponseReactor = Effect.gen(function* () {
           prNumber: context.prNumber, commentId: reply.commentId, body: reply.body,
         }).pipe(Effect.catchAll((e) => Effect.logWarning(`Failed to reply to review comment ${reply.commentId}: ${e}`)));
 
-        // 5. Try to resolve thread
-        if (commentContext.threadNodeId) {
-          yield* gitHubCli.resolveReviewThread({
-            cwd: context.cwd, threadNodeId: commentContext.threadNodeId,
-          }).pipe(Effect.catchAll((e) => Effect.logWarning(`Failed to resolve thread: ${e}`)));
+        // 5. Try to resolve thread — need to map comment → parent thread node ID via GraphQL
+        //    The commentNodeId stored is for the comment, not the thread.
+        //    Query: { node(id: "commentNodeId") { ... on PullRequestReviewComment { pullRequestReviewThread { id } } } }
+        if (commentContext.commentNodeId) {
+          const threadNodeId = yield* gitHubCli.execute({
+            cwd: context.cwd,
+            args: ["api", "graphql", "-f", `query={ node(id: "${commentContext.commentNodeId}") { ... on PullRequestReviewComment { pullRequestReviewThread { id } } } }`],
+          }).pipe(
+            Effect.map((r) => JSON.parse(r.stdout)?.data?.node?.pullRequestReviewThread?.id as string | undefined),
+            Effect.catchAll(() => Effect.succeed(undefined)),
+          );
+          if (threadNodeId) {
+            yield* gitHubCli.resolveReviewThread({
+              cwd: context.cwd, threadNodeId,
+            }).pipe(Effect.catchAll((e) => Effect.logWarning(`Failed to resolve thread: ${e}`)));
+          }
         }
       } else {
         yield* gitHubCli.createPrComment({
@@ -1167,6 +1183,9 @@ const makePrResponseReactor = Effect.gen(function* () {
     // 7. Clear turnInProgress flag so next poll cycle can dispatch
     yield* prCommentWatcher.markTurnComplete(context.threadId);
   });
+
+  // Adapt to actual makeDrainableWorker signature (takes processing function, returns { enqueue, drain })
+  const { enqueue, drain } = yield* makeDrainableWorker(processCompletedTurn);
 
   const start: PrResponseReactorShape["start"] = Effect.fn("start")(function* () {
     yield* Effect.forkScoped(
