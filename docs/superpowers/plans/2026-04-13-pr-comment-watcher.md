@@ -649,8 +649,8 @@ export interface PrCommentWatcherShape {
   readonly unwatchThread: (threadId: string) => Effect.Effect<void>;
   readonly getWatchedThreads: () => Effect.Effect<ReadonlyArray<PrWatcherStatus>>;
   readonly streamStatus: Stream.Stream<PrWatchStatusStreamEvent>;
-  readonly getTurnContext: (commandId: string) => PrWatcherTurnContext | undefined;
-  readonly clearTurnContext: (commandId: string) => void;
+  readonly getTurnContextByThreadId: (threadId: string) => PrWatcherTurnContext | undefined;
+  readonly clearTurnContextByThreadId: (threadId: string) => void;
   readonly markTurnComplete: (threadId: string) => Effect.Effect<void>;
 }
 
@@ -673,7 +673,7 @@ import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
 import { GitHubCli } from "../../git/Services/GitHubCli.ts";
 import { GitCore } from "../../git/Services/GitCore.ts";
-import { OrchestrationEngine } from "../Services/OrchestrationEngine.ts";
+import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProjectionPrWatcherRepository } from "../../persistence/Services/ProjectionPrWatchers.ts";
 import { PrCommentWatcher, type PrCommentWatcherShape, type PrWatcherTurnContext } from "../Services/PrCommentWatcher.ts";
 import { parseGitHubRepositoryNameWithOwnerFromRemoteUrl } from "@t3tools/shared/git";
@@ -692,12 +692,13 @@ interface ActivePrPoller {
 const makePrCommentWatcher = Effect.gen(function* () {
   const gitHubCli = yield* GitHubCli;
   const gitCore = yield* GitCore;
-  const orchestrationEngine = yield* OrchestrationEngine;
+  const orchestrationEngine = yield* OrchestrationEngineService;
   const projectionRepo = yield* ProjectionPrWatcherRepository;
   const watcherScope = yield* Effect.scope;
 
   const pollersRef = yield* SynchronizedRef.make(new Map<string, ActivePrPoller>());
   const turnsInProgressRef = yield* Ref.make(new Set<string>());
+  // Keyed by threadId (not commandId) since ProviderRuntimeTurnCompletedEvent has threadId
   const turnContextMap = new Map<string, PrWatcherTurnContext>();
   const statusPubSub = yield* PubSub.unbounded<PrWatchStatusStreamEvent>();
 
@@ -801,8 +802,8 @@ const makePrCommentWatcher = Effect.gen(function* () {
       commentMap.set(c.id, { type: "issue" });
     }
 
-    // Store turn context for PrResponseReactor
-    turnContextMap.set(commandId, {
+    // Store turn context keyed by threadId for PrResponseReactor
+    turnContextMap.set(input.threadId, {
       threadId: input.threadId,
       prNumber: input.prNumber,
       prUrl: input.watcher.prUrl,
@@ -813,7 +814,7 @@ const makePrCommentWatcher = Effect.gen(function* () {
     });
 
     // Set TTL cleanup (5 minutes)
-    setTimeout(() => turnContextMap.delete(commandId), 5 * 60 * 1000);
+    setTimeout(() => turnContextMap.delete(input.threadId), 5 * 60 * 1000);
 
     // Mark turn in progress
     yield* Ref.update(turnsInProgressRef, (set) => { const next = new Set(set); next.add(input.threadId); return next; });
@@ -997,11 +998,14 @@ const makePrCommentWatcher = Effect.gen(function* () {
     );
   });
 
-  const { drain } = yield* makeDrainableWorker({ capacity: 64, name: "PrCommentWatcher" }, (event) => Effect.void);
+  // Note: Check actual makeDrainableWorker signature in @t3tools/shared/DrainableWorker.
+  // It may take just a processing function, returning { enqueue, drain }.
+  // Adapt to match actual API — the drain capability is what matters here.
+  const { drain } = yield* makeDrainableWorker((event: unknown) => Effect.void);
 
-  // --- Public: turn context accessors ---
-  const getTurnContext = (commandId: string) => turnContextMap.get(commandId);
-  const clearTurnContext = (commandId: string) => { turnContextMap.delete(commandId); };
+  // --- Public: turn context accessors (keyed by threadId) ---
+  const getTurnContextByThreadId = (threadId: string) => turnContextMap.get(threadId);
+  const clearTurnContextByThreadId = (threadId: string) => { turnContextMap.delete(threadId); };
   const markTurnComplete = (threadId: string) =>
     Ref.update(turnsInProgressRef, (set) => { const next = new Set(set); next.delete(threadId); return next; });
 
@@ -1014,7 +1018,7 @@ const makePrCommentWatcher = Effect.gen(function* () {
       }))),
     ),
     streamStatus: Stream.fromPubSub(statusPubSub),
-    getTurnContext, clearTurnContext, markTurnComplete,
+    getTurnContextByThreadId, clearTurnContextByThreadId, markTurnComplete,
   } satisfies PrCommentWatcherShape;
 });
 
@@ -1109,16 +1113,25 @@ const makePrResponseReactor = Effect.gen(function* () {
   const gitHubCli = yield* GitHubCli;
   const providerRuntimeIngestion = yield* ProviderRuntimeIngestionService;
   const prCommentWatcher = yield* PrCommentWatcher;
+  const orchestrationEngine = yield* OrchestrationEngineService;
 
-  const { drain, worker } = yield* makeDrainableWorker(/* config */);
+  // Adapt to actual makeDrainableWorker signature (takes processing function, returns { enqueue, drain })
+  const { enqueue, drain } = yield* makeDrainableWorker(processCompletedTurn);
 
   const processCompletedTurn = Effect.fn("processCompletedTurn")(function* (event: ProviderRuntimeEvent) {
-    // 1. Check if this turn was initiated by PR watcher via typed accessor
-    const context = prCommentWatcher.getTurnContext(event.commandId);
+    // 1. Check if this thread has an active PR watcher turn via threadId
+    //    ProviderRuntimeTurnCompletedEvent has threadId but NOT commandId or responseText.
+    //    Use getTurnContextByThreadId to correlate.
+    const context = prCommentWatcher.getTurnContextByThreadId(event.threadId);
     if (!context) return; // Not a PR watcher turn
 
-    // 2. Extract AI's response text from the turn
-    const responseText = event.responseText; // adapt to actual event shape
+    // 2. Extract AI's response text from the thread's message history
+    //    The runtime event has no response text — read from orchestration read model.
+    const readModel = yield* orchestrationEngine.getReadModel();
+    const thread = readModel.threads.find((t) => t.id === event.threadId);
+    const lastAssistantMessage = thread?.messages?.filter((m) => m.role === "assistant").pop();
+    const responseText = lastAssistantMessage?.text ?? "";
+    if (!responseText) return;
 
     // 3. Parse structured replies
     const replies = parseAiResponse(responseText);
@@ -1149,7 +1162,7 @@ const makePrResponseReactor = Effect.gen(function* () {
     }
 
     // 6. Clean up turn context
-    prCommentWatcher.clearTurnContext(event.commandId);
+    prCommentWatcher.clearTurnContextByThreadId(event.threadId);
 
     // 7. Clear turnInProgress flag so next poll cycle can dispatch
     yield* prCommentWatcher.markTurnComplete(context.threadId);
@@ -1159,7 +1172,7 @@ const makePrResponseReactor = Effect.gen(function* () {
     yield* Effect.forkScoped(
       Stream.runForEach(providerRuntimeIngestion.streamRuntimeEvents, (event) => {
         if (event.type !== "turn.completed") return Effect.void;
-        return worker.enqueue(event);
+        return enqueue(event);
       }),
     );
   });
@@ -1256,6 +1269,9 @@ Layer.provideMerge(Layer.succeed(PrCommentWatcher, {
   unwatchThread: () => Effect.void,
   getWatchedThreads: () => Effect.succeed([]),
   streamStatus: Stream.empty,
+  getTurnContextByThreadId: () => undefined,
+  clearTurnContextByThreadId: () => {},
+  markTurnComplete: () => Effect.void,
 })),
 Layer.provideMerge(Layer.succeed(PrResponseReactor, {
   start: () => { started.push("prResponseReactor"); return Effect.void; },
@@ -1321,10 +1337,13 @@ In `apps/server/src/ws.ts`, add to the handler object:
     WS_METHODS.prWatchToggle,
     Effect.gen(function* () {
       if (input.enabled) {
-        // Resolve cwd from thread's workspace — look up thread from orchestration read model
-        const readModel = yield* orchestrationEngine.readModel;
-        const thread = readModel.threads.get(input.threadId);
-        const cwd = thread?.worktreePath ?? thread?.workspaceRoot ?? process.cwd();
+        // Resolve cwd from thread workspace — use resolveThreadWorkspaceCwd pattern
+        // from ProviderCommandReactor (reads thread.worktreePath or project.workspaceRoot)
+        const readModel = yield* orchestrationEngine.getReadModel();
+        const thread = readModel.threads.find((t: any) => t.id === input.threadId);
+        // worktreePath is on thread, workspaceRoot is on the parent project
+        const project = thread?.projectId ? readModel.projects.find((p: any) => p.id === thread.projectId) : null;
+        const cwd = thread?.worktreePath ?? project?.workspaceRoot ?? process.cwd();
         yield* prCommentWatcher.watchThread({ threadId: input.threadId, prNumber: input.prNumber, cwd });
       } else {
         yield* prCommentWatcher.unwatchThread(input.threadId);
