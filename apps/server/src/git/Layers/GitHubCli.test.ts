@@ -224,4 +224,87 @@ layer("GitHubCliLive", (it) => {
       assert.equal(error.message.includes("Pull request not found"), true);
     }),
   );
+
+  it.effect("lists PR review comments via gh api", () =>
+    Effect.gen(function* () {
+      const mockComments = [
+        {
+          id: 101,
+          nodeId: "PRR_node1",
+          body: "Please fix this.",
+          path: "src/index.ts",
+          line: 42,
+          originalLine: 42,
+          side: "RIGHT",
+          inReplyToId: null,
+          user: { login: "reviewer" },
+          createdAt: "2024-01-01T00:00:00Z",
+          updatedAt: "2024-01-01T00:00:00Z",
+          pullRequestReviewId: 9001,
+        },
+      ];
+
+      mockedRunProcess.mockResolvedValueOnce({
+        stdout: JSON.stringify(mockComments),
+        stderr: "",
+        code: 0,
+        signal: null,
+        timedOut: false,
+      });
+
+      const result = yield* Effect.gen(function* () {
+        const gh = yield* GitHubCli;
+        return yield* gh.listPrReviewComments({
+          cwd: "/repo",
+          owner: "octocat",
+          repo: "codething-mvp",
+          prNumber: 42,
+        });
+      });
+
+      assert.deepStrictEqual(result, mockComments);
+      expect(mockedRunProcess).toHaveBeenCalledWith(
+        "gh",
+        ["api", "/repos/octocat/codething-mvp/pulls/42/comments", "--paginate"],
+        expect.objectContaining({ cwd: "/repo" }),
+      );
+    }),
+  );
+
+  it.effect("replies to a review comment via gh api", () =>
+    Effect.gen(function* () {
+      mockedRunProcess.mockResolvedValueOnce({
+        stdout: JSON.stringify({ id: 202 }),
+        stderr: "",
+        code: 0,
+        signal: null,
+        timedOut: false,
+      });
+
+      yield* Effect.gen(function* () {
+        const gh = yield* GitHubCli;
+        return yield* gh.replyToReviewComment({
+          cwd: "/repo",
+          owner: "octocat",
+          repo: "codething-mvp",
+          prNumber: 42,
+          commentId: 101,
+          body: "Fixed in the latest commit.",
+        });
+      });
+
+      expect(mockedRunProcess).toHaveBeenCalledWith(
+        "gh",
+        [
+          "api",
+          "/repos/octocat/codething-mvp/pulls/42/comments/101/replies",
+          "-f",
+          "body=Fixed in the latest commit.",
+          "-X",
+          "POST",
+        ],
+        expect.objectContaining({ cwd: "/repo" }),
+      );
+    }),
+  );
 });
