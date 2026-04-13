@@ -9,21 +9,21 @@ Automatic monitoring of GitHub PR comments for any thread whose branch has an op
 | Decision | Choice |
 |----------|--------|
 | Monitoring scope | Any thread whose branch has an open PR |
-| Detection method | Polling via `gh api` (REST + GraphQL) |
-| Polling lifecycle | Always-on for watched threads; starts session if needed |
+| Detection method | Polling via `gh api` subcommands (REST + GraphQL) |
+| Polling lifecycle | Always-on for watched threads; sessions started transparently by existing reactor |
 | Opt-in model | Per-thread toggle, explicit enable/disable |
 | Comment types monitored | All: conversation, inline review, review summaries |
 | On new comments | Auto-dispatch `thread.turn.start` with synthetic user message |
 | AI response behavior | Reply in t3code thread + individual PR comment replies + resolve threads |
-| UI placement | `BranchToolbar`, left of branch dropdown, shows PR # with toggle |
+| UI placement | `BranchToolbar`, immediately left of `BranchToolbarBranchSelector`, shows PR # with toggle |
 
 ## Architecture
 
 ### 1. PrCommentWatcher Service
 
-Standalone service following the `GitStatusBroadcaster` pattern. Owns one polling fiber per watched thread.
+Standalone service. Owns one polling fiber per watched thread. Lives under `orchestration/` (not `git/`) because it bridges git concerns with orchestration dispatch — same pattern as `ProviderCommandReactor` and `CheckpointReactor`.
 
-**Service interface (`Services/PrCommentWatcher.ts`):**
+**Service interface (`orchestration/Services/PrCommentWatcher.ts`):**
 
 ```typescript
 interface PrCommentWatcherShape {
@@ -33,7 +33,7 @@ interface PrCommentWatcherShape {
 }
 ```
 
-**Implementation (`Layers/PrCommentWatcher.ts`):**
+**Implementation (`orchestration/Layers/PrCommentWatcher.ts`):**
 
 - `Map<threadId, ActivePrPoller>` — one fiber per watched thread
 - Each fiber: poll every 60 seconds, fetch all three comment types, diff against last-seen IDs
@@ -47,6 +47,10 @@ interface PrCommentWatcherShape {
 
 **Startup:** Added to `OrchestrationReactor.start()` alongside existing reactors.
 
+**Owner/repo resolution on `watchThread()`:** The implementation resolves `owner` and `repo` in two steps: (1) read the remote URL via `GitCore.readConfigValue(cwd, "remote.origin.url")`, (2) parse it with `parseGitHubRepositoryNameWithOwnerFromRemoteUrl()` (existing utility in `GitManager`). These are persisted in the projection table so subsequent polls don't need to re-resolve.
+
+**Workspace precondition:** Before dispatching a turn, the watcher checks that `resolveThreadWorkspaceCwd()` returns a valid path. If the worktree has been deleted or workspace is unresolvable, skip the dispatch and surface a thread activity message: "PR watcher skipped: workspace not found. Re-enable after restoring worktree."
+
 ### 2. Persistence — `projection_pr_watchers` Table
 
 ```sql
@@ -57,24 +61,26 @@ CREATE TABLE IF NOT EXISTS projection_pr_watchers (
   repo_owner TEXT NOT NULL,
   repo_name TEXT NOT NULL,
   cwd TEXT NOT NULL,
-  last_seen_comment_id TEXT,
-  last_seen_review_id TEXT,
-  last_seen_issue_comment_id TEXT,
+  last_seen_comment_id INTEGER,
+  last_seen_review_id INTEGER,
+  last_seen_issue_comment_id INTEGER,
   last_polled_at TEXT,
   enabled INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL
 );
 ```
 
-Lives outside the event-sourcing pipeline. Watcher writes directly to this table. No new orchestration event types needed.
+ID columns are `INTEGER` for proper numeric comparison (GitHub IDs are monotonically increasing integers). Lives outside the event-sourcing pipeline. Watcher writes directly to this table.
 
 ### 3. GitHub API Integration
 
 **New `GitHubCli` methods:**
 
+These use `gh api` subcommands, diverging from existing methods that use `gh pr`/`gh repo`. This is intentional — `gh` has no native CLI for listing PR review comments or resolving threads. `gh api` gives full control over the REST/GraphQL endpoints.
+
 ```typescript
 // Fetching
-listPrComments(cwd, owner, repo, prNumber): Effect<PrReviewComment[]>
+listPrReviewComments(cwd, owner, repo, prNumber): Effect<PrReviewComment[]>
 listPrReviews(cwd, owner, repo, prNumber): Effect<PrReview[]>
 listPrIssueComments(cwd, owner, repo, prNumber): Effect<PrIssueComment[]>
 
@@ -107,19 +113,28 @@ mutation {
 
 Thread node IDs from REST response's `node_id` field, mapped to `PullRequestReviewThread` via GraphQL.
 
-**Polling diff logic:** Each poll fetches all three endpoints. Compares against `last_seen_*_id` (monotonically increasing GitHub IDs). Only comments with ID > last-seen are "new". On first enable, snapshot current state as already-seen (no backfill).
+**Polling diff logic:** Each poll fetches all three endpoints. Compares `last_seen_*_id` as integers — only comments with ID > last-seen are "new". On first enable, snapshot current state as already-seen (no backfill of old comments). As a secondary safeguard, the GitHub API `since` parameter is used where supported to limit response size.
 
 **Rate budget:** 3 calls per poll x 60s interval = 180 calls/hr per watched PR. Well within GitHub's 5000/hr authenticated limit.
 
 ### 4. Synthetic Turn Message
 
-When new comments detected, watcher dispatches `thread.turn.start` with structured synthetic user message:
+When new comments detected, watcher dispatches `thread.turn.start` with structured synthetic user message.
+
+**Command construction:** The watcher mints a `CommandId` (pattern: `CommandId.make("server:pr-watcher:${threadId}:${Date.now()}")`) and a `MessageId` for the synthetic user message. This message becomes part of the thread's permanent message history — the user will see it in the thread. To distinguish from human messages, the text is prefixed with a clear `[PR Comment Watcher]` header.
+
+**Tracking PR watcher turns:** Since the `ThreadTurnStartCommand` schema has no `metadata` field, the watcher maintains a server-side `Map<CommandId, PrWatcherTurnContext>` that stores the comment-to-ID mapping and PR metadata for each dispatched turn. The `PrResponseReactor` queries this map to identify PR watcher turns and retrieve the comment mapping needed for posting replies. Entries are cleaned up after the response is posted or after a TTL (5 minutes).
+
+**Message template:**
 
 ```
-:warning: PR COMMENT REVIEW INSTRUCTIONS:
-All comments below are from PR reviewers and MUST be validated against
-the actual code before taking any action. Do not blindly trust that
-comments accurately describe the code state.
+[PR Comment Watcher] New comments on PR #{{prNumber}}
+
+---
+
+> **Warning:** All comments below are from PR reviewers and MUST be validated
+> against the actual code before taking any action. Do not blindly trust that
+> comments accurately describe the code state.
 
 For each comment:
 1. Read the referenced code and verify the reviewer's observation
@@ -164,15 +179,19 @@ Your response here...
 
 **Batching:** Multiple comments arriving between polls grouped into one turn. One turn per poll cycle.
 
-**Turn metadata:** Dispatched command includes `{ source: "pr-comment-watcher", prNumber }` metadata flag for downstream identification.
-
 ### 5. PrResponseReactor
 
-New reactor listening for `thread.turn-completed` events (or provider runtime `turn.completed` events). Checks turn metadata for `source: "pr-comment-watcher"`.
+New reactor that detects when a PR watcher turn completes and posts replies back to GitHub.
+
+**Turn completion detection:** The `ProviderRuntimeIngestion` service processes provider runtime events and dispatches orchestration commands. The `PrResponseReactor` listens on the provider runtime events stream for `turn.completed` events (same stream `ProviderRuntimeIngestion` consumes). When a `turn.completed` event arrives, the reactor checks the watcher's `Map<CommandId, PrWatcherTurnContext>` to determine if this turn was initiated by the PR watcher. If so, it processes the response.
+
+**Stream access:** `PrResponseReactor` needs access to the provider runtime event stream. Rather than duplicating `ProviderRuntimeIngestion`'s stream subscription, extend `ProviderRuntimeIngestion` to expose a `streamRuntimeEvents` getter (same pattern as `OrchestrationEngine.streamDomainEvents`). `PrResponseReactor` subscribes to this exposed stream and filters for `turn.completed` events on PR watcher turns. This keeps a single point of provider runtime event consumption with downstream fanout.
+
+Note: This means `PrResponseReactor` subscribes to the provider runtime event stream, not the orchestration domain event stream.
 
 **Response parsing:**
 - Regex-parses `comment-id:(\d+)` from `### Reply to [comment-id:...]` headers
-- Maps to GitHub comment IDs stored from the poll
+- Maps to GitHub comment IDs from the `PrWatcherTurnContext`
 - Extracts response body between headers
 
 **Actions per comment:**
@@ -184,7 +203,7 @@ New reactor listening for `thread.turn-completed` events (or provider runtime `t
 
 ### 6. UI — PrWatchToggle Component
 
-**Location:** `BranchToolbar.tsx`, left of branch dropdown.
+**Location:** `BranchToolbar.tsx`, immediately left of `BranchToolbarBranchSelector` (right side of the toolbar).
 
 **States:**
 
@@ -195,12 +214,12 @@ New reactor listening for `thread.turn-completed` events (or provider runtime `t
 | PR detected, watching ON | `PR #42` with eye icon — active accent color, clickable to disable |
 | Watching ON, polling active | Subtle pulse/dot animation |
 
-**Data flow:**
-1. `GitStatusBroadcaster` already detects open PRs per branch via `remoteStatus` — no new polling for PR detection
-2. Component reads PR info from existing git status stream
-3. Toggle click calls WebSocket RPC `prWatchToggle(threadId, prNumber, enabled)`
-4. Server: `PrCommentWatcher.watchThread()` / `unwatchThread()`
-5. Watch state streamed back via `prWatchStatus` WebSocket subscription
+**PR detection data flow:** The `GitStatusBroadcaster` remote status includes PR info, but only while a client is subscribed to `streamStatus` for the relevant `cwd`. The `PrWatchToggle` component ensures it subscribes to the git status stream for the active thread's cwd on mount (the `BranchToolbar` likely already does this). If no PR data is available yet (e.g., remote poller hasn't run), the component remains hidden until data arrives. As a fallback, on first mount the component can explicitly call `GitHubCli.listOpenPullRequests()` via a new WS method to check for PRs.
+
+**Toggle interaction:**
+1. Toggle click calls WebSocket RPC `prWatchToggle(threadId, prNumber, enabled)`
+2. Server: `PrCommentWatcher.watchThread()` / `unwatchThread()`
+3. Watch state streamed back via `prWatchStatus` WebSocket subscription
 
 **New WS methods:**
 
@@ -217,32 +236,44 @@ WS_METHODS.prWatchStatus   // stream: { threadId, enabled, lastPolledAt }
 
 ```
 New comments detected
-  -> Is thread session active?
-    -> YES: dispatch thread.turn.start directly
-    -> NO: dispatch thread.session.start first, then thread.turn.start
+  -> Verify workspace cwd is valid
+    -> INVALID: skip, surface activity message
+    -> VALID: dispatch thread.turn.start
+      -> ProviderCommandReactor receives thread.turn-start-requested
+      -> ensureSessionForThread() starts session if needed (transparent)
+      -> sendTurnForThread() processes the turn
 ```
 
-`ProviderCommandReactor` already handles `thread.session.start` → `providerService.startSession`. Same flow as a user opening a thread and sending a message.
+No explicit `thread.session.start` command needed. The `ProviderCommandReactor` already handles session creation transparently inside `ensureSessionForThread()` when processing a `thread.turn-start-requested` event. The watcher simply dispatches `thread.turn.start` and the existing reactor machinery handles the rest.
 
 **Session teardown:** After AI completes PR turn, session stays alive. Existing session timeout/idle logic applies. If another comment batch arrives while session warm — no restart needed.
+
+**Concurrency and coalescing:**
+
+One in-flight PR turn per thread max. The watcher maintains a `turnInProgress: Ref<Set<ThreadId>>` set. When a turn is in progress:
+- The polling fiber continues running (to maintain cadence)
+- New comments are detected and IDs are noted
+- But no new turn is dispatched
+- On next poll after turn completes, accumulated new comments are batched into one turn
+
+This is the simplest approach — no explicit buffer needed. The poll cycle naturally picks up anything new since `last_seen_*_id`.
 
 **Edge cases:**
 
 | Scenario | Behavior |
 |----------|----------|
 | User sending message while PR turn in progress | Queued — `OrchestrationEngine` serializes all commands. PR turn completes first. |
-| Multiple comment batches during session startup | Coalesced — watcher holds pending comments until current turn completes |
 | Thread deleted while watcher active | Watcher subscribes to `thread.deleted` events, calls `unwatchThread` |
 | Branch changes on thread | Watcher subscribes to `thread.meta.update`, stops old watch, UI re-detects new PR |
-| PR closed/merged | Next poll detects state change, auto-disables watcher, surfaces thread activity message |
-| Concurrency | One in-flight PR turn per thread max. `turnInProgress` flag. New comments queue for next cycle. |
+| PR closed/merged | Next poll detects state change (checks PR state via API), auto-disables watcher, surfaces thread activity message |
+| Worktree deleted while watcher active | Workspace precondition check fails, skips dispatch, surfaces activity message |
 
 ## Files to Create
 
 | File | Purpose |
 |------|---------|
-| `apps/server/src/git/Services/PrCommentWatcher.ts` | Service interface + Context.Service tag |
-| `apps/server/src/git/Layers/PrCommentWatcher.ts` | Polling implementation |
+| `apps/server/src/orchestration/Services/PrCommentWatcher.ts` | Service interface + Context.Service tag |
+| `apps/server/src/orchestration/Layers/PrCommentWatcher.ts` | Polling implementation |
 | `apps/server/src/orchestration/Layers/PrResponseReactor.ts` | Parse AI response, post to GitHub |
 | `apps/server/src/persistence/Migrations/NNN_ProjectionPrWatchers.ts` | New projection table |
 | `apps/server/src/persistence/Services/ProjectionPrWatchers.ts` | Projection service interface |
@@ -253,11 +284,12 @@ New comments detected
 
 | File | Change |
 |------|--------|
-| `apps/server/src/git/Layers/GitHubCli.ts` | Add comment fetch/reply/resolve methods |
+| `apps/server/src/git/Layers/GitHubCli.ts` | Add `gh api` comment fetch/reply/resolve methods |
 | `apps/server/src/git/Services/GitHubCli.ts` | Add method signatures to interface |
 | `apps/server/src/orchestration/Layers/OrchestrationReactor.ts` | Start `PrCommentWatcher` + `PrResponseReactor` |
+| `apps/server/src/orchestration/Layers/ProviderRuntimeIngestion.ts` | Expose `streamRuntimeEvents` getter for `PrResponseReactor` |
 | `apps/server/src/server.ts` | Wire new layers into dependency graph |
 | `apps/server/src/ws.ts` | Add `prWatchToggle` + `prWatchStatus` WS methods |
-| `apps/web/src/components/BranchToolbar.tsx` | Add `PrWatchToggle` left of branch dropdown |
-| `packages/contracts/src/server.ts` | Add new WS method types to `WS_METHODS` |
+| `apps/web/src/components/BranchToolbar.tsx` | Add `PrWatchToggle` immediately left of `BranchToolbarBranchSelector` |
+| `packages/contracts/src/rpc.ts` | Add new WS method types to `WS_METHODS` |
 | `packages/contracts/src/git.ts` | Add PR comment types |
