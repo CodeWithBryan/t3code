@@ -432,3 +432,41 @@ export const GitActionProgressEvent = Schema.Union([
   GitActionFailedEvent,
 ]);
 export type GitActionProgressEvent = typeof GitActionProgressEvent.Type;
+
+// --- PR Comment Types ---
+
+export const PrReviewComment = Schema.Struct({
+  id: Schema.Number,
+  nodeId: Schema.String,
+  body: Schema.String,
+  path: Schema.String,
+  line: Schema.NullOr(Schema.Number),
+  originalLine: Schema.NullOr(Schema.Number),
+  side: Schema.String,
+  inReplyToId: Schema.NullOr(Schema.Number),
+  user: Schema.Struct({ login: Schema.String }),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+  pullRequestReviewId: Schema.Number,
+});
+export type PrReviewComment = typeof PrReviewComment.Type;
+
+export const PrReview = Schema.Struct({
+  id: Schema.Number,
+  nodeId: Schema.String,
+  body: Schema.String,
+  state: Schema.String, // "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" | "DISMISSED" | "PENDING"
+  user: Schema.Struct({ login: Schema.String }),
+  submittedAt: Schema.String,
+});
+export type PrReview = typeof PrReview.Type;
+
+export const PrIssueComment = Schema.Struct({
+  id: Schema.Number,
+  nodeId: Schema.String,
+  body: Schema.String,
+  user: Schema.Struct({ login: Schema.String }),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+export type PrIssueComment = typeof PrIssueComment.Type;
