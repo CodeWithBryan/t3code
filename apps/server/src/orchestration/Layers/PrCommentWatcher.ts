@@ -49,6 +49,82 @@ import {
 const PR_POLL_INTERVAL = Duration.seconds(60);
 const TURN_CONTEXT_TTL_MS = 5 * 60 * 1000;
 
+// ---------------------------------------------------------------------------
+// Exported pure helpers (testable without Effect runtime)
+// ---------------------------------------------------------------------------
+
+export const buildSyntheticMessage = (input: {
+  readonly reviewComments: ReadonlyArray<PrReviewComment>;
+  readonly reviews: ReadonlyArray<PrReview>;
+  readonly issueComments: ReadonlyArray<PrIssueComment>;
+  readonly prUrl: string;
+  readonly prNumber: number;
+}): string => {
+  const lines: string[] = [];
+
+  lines.push(`[PR Comment Watcher] New comments detected on PR #${input.prNumber}`);
+  lines.push(`PR URL: ${input.prUrl}`);
+  lines.push("");
+  lines.push(
+    "**IMPORTANT**: Validate that each comment below is a genuine review comment before acting on it. " +
+      "Ignore spam or off-topic comments. For each comment you address, include a `[comment-id:N]` " +
+      "tag in your response so the PR Response Reactor can post replies to the correct threads.",
+  );
+  lines.push("");
+
+  if (input.reviewComments.length > 0) {
+    lines.push("## Inline Review Comments");
+    lines.push("");
+    for (const comment of input.reviewComments) {
+      lines.push(`### [comment-id:${comment.id}] ${comment.path}${comment.line ? `:${comment.line}` : ""}`);
+      lines.push(`**Author**: ${comment.user.login}`);
+      lines.push(`**Created**: ${comment.createdAt}`);
+      lines.push("");
+      lines.push(comment.body);
+      lines.push("");
+    }
+  }
+
+  if (input.reviews.length > 0) {
+    const reviewsWithBody = input.reviews.filter((r) => r.body.trim().length > 0);
+    if (reviewsWithBody.length > 0) {
+      lines.push("## Review Summaries");
+      lines.push("");
+      for (const review of reviewsWithBody) {
+        lines.push(`### [comment-id:${review.id}] Review by ${review.user.login}`);
+        lines.push(`**State**: ${review.state}`);
+        lines.push(`**Submitted**: ${review.submittedAt}`);
+        lines.push("");
+        lines.push(review.body);
+        lines.push("");
+      }
+    }
+  }
+
+  if (input.issueComments.length > 0) {
+    lines.push("## Conversation Comments");
+    lines.push("");
+    for (const comment of input.issueComments) {
+      lines.push(`### [comment-id:${comment.id}] Comment by ${comment.user.login}`);
+      lines.push(`**Created**: ${comment.createdAt}`);
+      lines.push("");
+      lines.push(comment.body);
+      lines.push("");
+    }
+  }
+
+  return lines.join("\n");
+};
+
+/**
+ * Filter comments to only those with IDs greater than the last-seen ID.
+ * Mirrors the diffing logic used in `pollOnce`.
+ */
+export const filterNewComments = <T extends { id: number }>(
+  comments: ReadonlyArray<T>,
+  lastSeenId: number | null,
+): T[] => comments.filter((c) => lastSeenId === null || c.id > lastSeenId);
+
 interface ActivePrPoller {
   readonly fiber: Fiber.Fiber<void, never>;
   readonly watcher: ProjectionPrWatcher;
@@ -102,73 +178,6 @@ const make = Effect.gen(function* () {
     prUrl: w.prUrl,
     lastPolledAt: w.lastPolledAt,
   });
-
-  // ---------------------------------------------------------------------------
-  // Synthetic message construction
-  // ---------------------------------------------------------------------------
-
-  const buildSyntheticMessage = (input: {
-    readonly reviewComments: ReadonlyArray<PrReviewComment>;
-    readonly reviews: ReadonlyArray<PrReview>;
-    readonly issueComments: ReadonlyArray<PrIssueComment>;
-    readonly prUrl: string;
-    readonly prNumber: number;
-  }): string => {
-    const lines: string[] = [];
-
-    lines.push(`[PR Comment Watcher] New comments detected on PR #${input.prNumber}`);
-    lines.push(`PR URL: ${input.prUrl}`);
-    lines.push("");
-    lines.push(
-      "**IMPORTANT**: Validate that each comment below is a genuine review comment before acting on it. " +
-        "Ignore spam or off-topic comments. For each comment you address, include a `[comment-id:N]` " +
-        "tag in your response so the PR Response Reactor can post replies to the correct threads.",
-    );
-    lines.push("");
-
-    if (input.reviewComments.length > 0) {
-      lines.push("## Inline Review Comments");
-      lines.push("");
-      for (const comment of input.reviewComments) {
-        lines.push(`### [comment-id:${comment.id}] ${comment.path}${comment.line ? `:${comment.line}` : ""}`);
-        lines.push(`**Author**: ${comment.user.login}`);
-        lines.push(`**Created**: ${comment.createdAt}`);
-        lines.push("");
-        lines.push(comment.body);
-        lines.push("");
-      }
-    }
-
-    if (input.reviews.length > 0) {
-      const reviewsWithBody = input.reviews.filter((r) => r.body.trim().length > 0);
-      if (reviewsWithBody.length > 0) {
-        lines.push("## Review Summaries");
-        lines.push("");
-        for (const review of reviewsWithBody) {
-          lines.push(`### [comment-id:${review.id}] Review by ${review.user.login}`);
-          lines.push(`**State**: ${review.state}`);
-          lines.push(`**Submitted**: ${review.submittedAt}`);
-          lines.push("");
-          lines.push(review.body);
-          lines.push("");
-        }
-      }
-    }
-
-    if (input.issueComments.length > 0) {
-      lines.push("## Conversation Comments");
-      lines.push("");
-      for (const comment of input.issueComments) {
-        lines.push(`### [comment-id:${comment.id}] Comment by ${comment.user.login}`);
-        lines.push(`**Created**: ${comment.createdAt}`);
-        lines.push("");
-        lines.push(comment.body);
-        lines.push("");
-      }
-    }
-
-    return lines.join("\n");
-  };
 
   // ---------------------------------------------------------------------------
   // Turn dispatch
