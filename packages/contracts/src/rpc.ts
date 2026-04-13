@@ -71,6 +71,7 @@ import {
   ServerUpsertKeybindingResult,
 } from "./server";
 import { ServerSettings, ServerSettingsError, ServerSettingsPatch } from "./settings";
+import { PrWatchToggleInput, PrWatchStatusStreamEvent } from "./prCommentWatcher";
 
 export const WS_METHODS = {
   // Project registry methods
@@ -95,6 +96,8 @@ export const WS_METHODS = {
   gitInit: "git.init",
   gitResolvePullRequest: "git.resolvePullRequest",
   gitPreparePullRequestThread: "git.preparePullRequestThread",
+  prWatchToggle: "git.prWatchToggle",
+  subscribePrWatchStatus: "git.subscribePrWatchStatus",
 
   // Terminal methods
   terminalOpen: "terminal.open",
@@ -341,6 +344,18 @@ export const WsSubscribeAuthAccessRpc = Rpc.make(WS_METHODS.subscribeAuthAccess,
   stream: true,
 });
 
+export const WsPrWatchToggleRpc = Rpc.make(WS_METHODS.prWatchToggle, {
+  payload: PrWatchToggleInput,
+  success: Schema.Void,
+  error: GitManagerServiceError,
+});
+
+export const WsSubscribePrWatchStatusRpc = Rpc.make(WS_METHODS.subscribePrWatchStatus, {
+  payload: Schema.Void,
+  success: PrWatchStatusStreamEvent,
+  stream: true,
+});
+
 export const WsRpcGroup = RpcGroup.make(
   WsServerGetConfigRpc,
   WsServerRefreshProvidersRpc,
@@ -372,6 +387,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsSubscribeServerConfigRpc,
   WsSubscribeServerLifecycleRpc,
   WsSubscribeAuthAccessRpc,
+  WsPrWatchToggleRpc,
+  WsSubscribePrWatchStatusRpc,
   WsOrchestrationDispatchCommandRpc,
   WsOrchestrationGetTurnDiffRpc,
   WsOrchestrationGetFullThreadDiffRpc,
