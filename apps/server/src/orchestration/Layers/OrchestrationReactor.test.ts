@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { CheckpointReactor } from "../Services/CheckpointReactor.ts";
 import { ProviderCommandReactor } from "../Services/ProviderCommandReactor.ts";
 import { ProviderRuntimeIngestionService } from "../Services/ProviderRuntimeIngestion.ts";
+import { PrCommentWatcher } from "../Services/PrCommentWatcher.ts";
+import { PrResponseReactor } from "../Services/PrResponseReactor.ts";
 import { OrchestrationReactor } from "../Services/OrchestrationReactor.ts";
 import { makeOrchestrationReactor } from "./OrchestrationReactor.ts";
 
@@ -50,6 +52,31 @@ describe("OrchestrationReactor", () => {
             drain: Effect.void,
           }),
         ),
+        Layer.provideMerge(
+          Layer.succeed(PrCommentWatcher, {
+            start: () => {
+              started.push("prCommentWatcher");
+              return Effect.void;
+            },
+            drain: Effect.void,
+            watchThread: () => Effect.void,
+            unwatchThread: () => Effect.void,
+            getWatchedThreads: () => Effect.succeed([]),
+            streamStatus: Stream.empty,
+            getTurnContextByThreadId: () => undefined,
+            clearTurnContextByThreadId: () => {},
+            markTurnComplete: () => Effect.void,
+          }),
+        ),
+        Layer.provideMerge(
+          Layer.succeed(PrResponseReactor, {
+            start: () => {
+              started.push("prResponseReactor");
+              return Effect.void;
+            },
+            drain: Effect.void,
+          }),
+        ),
       ),
     );
 
@@ -61,6 +88,8 @@ describe("OrchestrationReactor", () => {
       "provider-runtime-ingestion",
       "provider-command-reactor",
       "checkpoint-reactor",
+      "prCommentWatcher",
+      "prResponseReactor",
     ]);
 
     await Effect.runPromise(Scope.close(scope, Exit.void));
