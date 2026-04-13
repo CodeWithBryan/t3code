@@ -7,7 +7,8 @@
  * @module ProviderRuntimeIngestionService
  */
 import { Context } from "effect";
-import type { Effect, Scope } from "effect";
+import type { Effect, Scope, Stream } from "effect";
+import type { ProviderRuntimeEvent } from "@t3tools/contracts";
 
 /**
  * ProviderRuntimeIngestionShape - Service API for runtime ingestion lifecycle.
@@ -29,6 +30,13 @@ export interface ProviderRuntimeIngestionShape {
    * Intended for test use to replace timing-sensitive sleeps.
    */
   readonly drain: Effect.Effect<void>;
+
+  /**
+   * A stream of all provider runtime events received by this service.
+   * Downstream consumers (e.g. PrResponseReactor) can subscribe to observe
+   * every event as it flows through the ingestion pipeline.
+   */
+  readonly streamRuntimeEvents: Stream.Stream<ProviderRuntimeEvent>;
 }
 
 /**
