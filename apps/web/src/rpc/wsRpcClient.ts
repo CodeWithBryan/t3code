@@ -96,6 +96,8 @@ export interface WsRpcClient {
     readonly preparePullRequestThread: RpcUnaryMethod<
       typeof WS_METHODS.gitPreparePullRequestThread
     >;
+    readonly prWatchToggle: RpcUnaryMethod<typeof WS_METHODS.prWatchToggle>;
+    readonly onPrWatchStatus: RpcStreamMethod<typeof WS_METHODS.subscribePrWatchStatus>;
   };
   readonly server: {
     readonly getConfig: RpcUnaryNoArgMethod<typeof WS_METHODS.serverGetConfig>;
@@ -197,6 +199,14 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.gitResolvePullRequest](input)),
       preparePullRequestThread: (input) =>
         transport.request((client) => client[WS_METHODS.gitPreparePullRequestThread](input)),
+      prWatchToggle: (input) =>
+        transport.request((client) => client[WS_METHODS.prWatchToggle](input)),
+      onPrWatchStatus: (listener, options) =>
+        transport.subscribe(
+          (client) => client[WS_METHODS.subscribePrWatchStatus](undefined as void),
+          listener,
+          options,
+        ),
     },
     server: {
       getConfig: () => transport.request((client) => client[WS_METHODS.serverGetConfig]({})),
