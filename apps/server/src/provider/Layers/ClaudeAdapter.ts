@@ -719,6 +719,35 @@ function extractExitPlanModePlan(value: unknown): string | undefined {
     : undefined;
 }
 
+function extractTodoWriteSteps(
+  input: unknown,
+): Array<{ step: string; status: "pending" | "inProgress" | "completed" }> | null {
+  if (!input || typeof input !== "object") return null;
+  const rec = input as Record<string, unknown>;
+  if (!Array.isArray(rec.todos)) return null;
+
+  const steps: Array<{ step: string; status: "pending" | "inProgress" | "completed" }> = [];
+  for (const todo of rec.todos) {
+    if (!todo || typeof todo !== "object") continue;
+    const t = todo as Record<string, unknown>;
+    const content = typeof t.content === "string" ? t.content : null;
+    const activeForm = typeof t.activeForm === "string" ? t.activeForm : null;
+    const rawStatus = typeof t.status === "string" ? t.status : null;
+    if (!content || !rawStatus) continue;
+
+    const status: "pending" | "inProgress" | "completed" =
+      rawStatus === "in_progress"
+        ? "inProgress"
+        : rawStatus === "completed"
+          ? "completed"
+          : "pending";
+    const step = status === "inProgress" && activeForm ? activeForm : content;
+    steps.push({ step, status });
+  }
+
+  return steps.length > 0 ? steps : null;
+}
+
 function exitPlanCaptureKey(input: {
   readonly toolUseId?: string | undefined;
   readonly planMarkdown: string;
@@ -1884,6 +1913,38 @@ const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           rawSource: "claude.sdk.message",
           rawMethod: "claude/assistant",
           rawPayload: message,
+        });
+      }
+
+      // Detect TodoWrite tool calls and emit turn.plan.updated so the
+      // PlanSidebar can display structured todo-step progress.
+      for (const block of content) {
+        if (!block || typeof block !== "object") {
+          continue;
+        }
+        const toolUse = block as {
+          type?: unknown;
+          name?: unknown;
+          input?: unknown;
+        };
+        if (toolUse.type !== "tool_use" || toolUse.name !== "TodoWrite") {
+          continue;
+        }
+        const steps = extractTodoWriteSteps(toolUse.input);
+        if (!steps) {
+          continue;
+        }
+        const stamp = yield* makeEventStamp();
+        yield* offerRuntimeEvent({
+          type: "turn.plan.updated",
+          eventId: stamp.eventId,
+          provider: PROVIDER,
+          createdAt: stamp.createdAt,
+          threadId: context.session.threadId,
+          ...(context.turnState ? { turnId: asCanonicalTurnId(context.turnState.turnId) } : {}),
+          payload: {
+            plan: steps,
+          },
         });
       }
     }
