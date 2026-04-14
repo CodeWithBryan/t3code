@@ -1,8 +1,10 @@
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
-import { memo, useMemo } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 
 import { useComposerDraftStore, type DraftId } from "../composerDraftStore";
+import { readEnvironmentConnection } from "../environments/runtime";
+import { useGitStatus } from "../lib/gitStatusState";
 import { useStore } from "../store";
 import { createProjectSelectorByRef, createThreadSelectorByRef } from "../storeSelectors";
 import {
@@ -13,6 +15,7 @@ import {
 import { BranchToolbarBranchSelector } from "./BranchToolbarBranchSelector";
 import { BranchToolbarEnvironmentSelector } from "./BranchToolbarEnvironmentSelector";
 import { BranchToolbarEnvModeSelector } from "./BranchToolbarEnvModeSelector";
+import { PrWatchToggle } from "./PrWatchToggle";
 import { Separator } from "./ui/separator";
 
 interface BranchToolbarProps {
@@ -69,6 +72,42 @@ export const BranchToolbar = memo(function BranchToolbar({
   const showEnvironmentPicker =
     availableEnvironments && availableEnvironments.length > 1 && onEnvironmentChange;
 
+  const branchCwd = activeWorktreePath ?? activeProject?.cwd ?? null;
+  const gitStatus = useGitStatus({ environmentId, cwd: branchCwd });
+  const prInfo = gitStatus.data?.pr ?? null;
+
+  const [watcherEnabled, setWatcherEnabled] = useState(false);
+
+  useEffect(() => {
+    const connection = readEnvironmentConnection(environmentId);
+    if (!connection) return;
+    const unsubscribe = connection.client.git.onPrWatchStatus((event) => {
+      if (event._tag === "snapshot") {
+        const match = event.watchers.find((w) => w.threadId === threadId);
+        setWatcherEnabled(match?.enabled ?? false);
+      } else if (event._tag === "updated" && event.watcher.threadId === threadId) {
+        setWatcherEnabled(event.watcher.enabled);
+      } else if (event._tag === "removed" && event.threadId === threadId) {
+        setWatcherEnabled(false);
+      }
+    });
+    return unsubscribe;
+  }, [environmentId, threadId]);
+
+  const handlePrWatchToggle = useCallback(
+    (enabled: boolean) => {
+      if (!prInfo) return;
+      const connection = readEnvironmentConnection(environmentId);
+      connection?.client.git.prWatchToggle({
+        threadId,
+        prNumber: prInfo.number,
+        enabled,
+      });
+      setWatcherEnabled(enabled);
+    },
+    [environmentId, threadId, prInfo],
+  );
+
   if (!hasActiveThread || !activeProject) return null;
 
   return (
@@ -93,14 +132,21 @@ export const BranchToolbar = memo(function BranchToolbar({
         />
       </div>
 
-      <BranchToolbarBranchSelector
-        environmentId={environmentId}
-        threadId={threadId}
-        {...(draftId ? { draftId } : {})}
-        envLocked={envLocked}
-        {...(onCheckoutPullRequestRequest ? { onCheckoutPullRequestRequest } : {})}
-        {...(onComposerFocusRequest ? { onComposerFocusRequest } : {})}
-      />
+      <div className="flex items-center gap-1">
+        <PrWatchToggle
+          prNumber={prInfo?.number ?? null}
+          isWatching={watcherEnabled}
+          onToggle={handlePrWatchToggle}
+        />
+        <BranchToolbarBranchSelector
+          environmentId={environmentId}
+          threadId={threadId}
+          {...(draftId ? { draftId } : {})}
+          envLocked={envLocked}
+          {...(onCheckoutPullRequestRequest ? { onCheckoutPullRequestRequest } : {})}
+          {...(onComposerFocusRequest ? { onComposerFocusRequest } : {})}
+        />
+      </div>
     </div>
   );
 });

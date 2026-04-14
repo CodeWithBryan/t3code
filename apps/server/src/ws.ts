@@ -52,6 +52,7 @@ import { WorkspacePathOutsideRootError } from "./workspace/Services/WorkspacePat
 import { ProjectSetupScriptRunner } from "./project/Services/ProjectSetupScriptRunner";
 import { RepositoryIdentityResolver } from "./project/Services/RepositoryIdentityResolver";
 import { ServerEnvironment } from "./environment/Services/ServerEnvironment";
+import { PrCommentWatcher } from "./orchestration/Services/PrCommentWatcher.ts";
 import { ServerAuth } from "./auth/Services/ServerAuth";
 import {
   BootstrapCredentialService,
@@ -130,6 +131,7 @@ const makeWsRpcLayer = (currentSessionId: AuthSessionId) =>
     Effect.gen(function* () {
       const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
       const orchestrationEngine = yield* OrchestrationEngineService;
+      const prCommentWatcher = yield* PrCommentWatcher;
       const checkpointDiffQuery = yield* CheckpointDiffQuery;
       const keybindings = yield* Keybindings;
       const open = yield* Open;
@@ -862,6 +864,43 @@ const makeWsRpcLayer = (currentSessionId: AuthSessionId) =>
           observeRpcEffect(
             WS_METHODS.gitInit,
             git.initRepo(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+            { "rpc.aggregate": "git" },
+          ),
+        [WS_METHODS.prWatchToggle]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.prWatchToggle,
+            Effect.gen(function* () {
+              if (input.enabled) {
+                const readModel = yield* orchestrationEngine.getReadModel();
+                const thread = readModel.threads.find((t: any) => t.id === input.threadId);
+                const project = thread?.projectId
+                  ? readModel.projects.find((p: any) => p.id === thread.projectId)
+                  : null;
+                const cwd =
+                  thread?.worktreePath ?? project?.workspaceRoot ?? process.cwd();
+                yield* prCommentWatcher.watchThread({
+                  threadId: input.threadId,
+                  prNumber: input.prNumber,
+                  cwd,
+                });
+              } else {
+                yield* prCommentWatcher.unwatchThread(input.threadId);
+              }
+            }),
+            { "rpc.aggregate": "git" },
+          ),
+        [WS_METHODS.subscribePrWatchStatus]: (_input) =>
+          observeRpcStreamEffect(
+            WS_METHODS.subscribePrWatchStatus,
+            Effect.gen(function* () {
+              const watchers = yield* prCommentWatcher.getWatchedThreads();
+              const snapshot = Stream.make({
+                _tag: "snapshot" as const,
+                watchers,
+              });
+              const live = prCommentWatcher.streamStatus;
+              return Stream.concat(snapshot, live);
+            }),
             { "rpc.aggregate": "git" },
           ),
         [WS_METHODS.terminalOpen]: (input) =>

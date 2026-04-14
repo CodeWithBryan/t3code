@@ -9,7 +9,7 @@ import { Context } from "effect";
 import type { Effect } from "effect";
 
 import type { ProcessRunResult } from "../../processRunner";
-import type { GitHubCliError } from "@t3tools/contracts";
+import type { GitHubCliError, PrIssueComment, PrReview, PrReviewComment } from "@t3tools/contracts";
 
 export interface GitHubPullRequestSummary {
   readonly number: number;
@@ -92,6 +92,67 @@ export interface GitHubCliShape {
     readonly cwd: string;
     readonly reference: string;
     readonly force?: boolean;
+  }) => Effect.Effect<void, GitHubCliError>;
+
+  /**
+   * List all inline review comments on a pull request.
+   */
+  readonly listPrReviewComments: (input: {
+    readonly cwd: string;
+    readonly owner: string;
+    readonly repo: string;
+    readonly prNumber: number;
+  }) => Effect.Effect<ReadonlyArray<PrReviewComment>, GitHubCliError>;
+
+  /**
+   * List all reviews on a pull request.
+   */
+  readonly listPrReviews: (input: {
+    readonly cwd: string;
+    readonly owner: string;
+    readonly repo: string;
+    readonly prNumber: number;
+  }) => Effect.Effect<ReadonlyArray<PrReview>, GitHubCliError>;
+
+  /**
+   * List all issue-style comments on a pull request.
+   */
+  readonly listPrIssueComments: (input: {
+    readonly cwd: string;
+    readonly owner: string;
+    readonly repo: string;
+    readonly prNumber: number;
+  }) => Effect.Effect<ReadonlyArray<PrIssueComment>, GitHubCliError>;
+
+  /**
+   * Reply to an existing inline review comment on a pull request.
+   */
+  readonly replyToReviewComment: (input: {
+    readonly cwd: string;
+    readonly owner: string;
+    readonly repo: string;
+    readonly prNumber: number;
+    readonly commentId: number;
+    readonly body: string;
+  }) => Effect.Effect<void, GitHubCliError>;
+
+  /**
+   * Create a new issue-style comment on a pull request.
+   */
+  readonly createPrComment: (input: {
+    readonly cwd: string;
+    readonly owner: string;
+    readonly repo: string;
+    readonly prNumber: number;
+    readonly body: string;
+  }) => Effect.Effect<void, GitHubCliError>;
+
+  /**
+   * Resolve a pull request review thread via GraphQL mutation.
+   */
+  readonly resolveReviewThread: (input: {
+    readonly cwd: string;
+    readonly threadNodeId: string;
   }) => Effect.Effect<void, GitHubCliError>;
 }
 

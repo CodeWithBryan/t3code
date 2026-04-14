@@ -100,6 +100,7 @@ import { WorkspaceFileSystemLive } from "./workspace/Layers/WorkspaceFileSystem.
 import { WorkspacePathsLive } from "./workspace/Layers/WorkspacePaths.ts";
 import { ServerSecretStoreLive } from "./auth/Layers/ServerSecretStore.ts";
 import { ServerAuthLive } from "./auth/Layers/ServerAuth.ts";
+import { PrCommentWatcher } from "./orchestration/Services/PrCommentWatcher.ts";
 
 const defaultProjectId = ProjectId.make("project-default");
 const defaultThreadId = ThreadId.make("thread-default");
@@ -444,6 +445,19 @@ const buildAppUnderTest = (options?: {
               diff: "",
             }),
           ...options?.layers?.checkpointDiffQuery,
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(PrCommentWatcher)({
+          start: () => Effect.void,
+          drain: Effect.void,
+          watchThread: () => Effect.void,
+          unwatchThread: () => Effect.void,
+          getWatchedThreads: () => Effect.succeed([]),
+          streamStatus: Stream.empty,
+          getTurnContextByThreadId: () => undefined,
+          clearTurnContextByThreadId: () => {},
+          markTurnComplete: () => Effect.void,
         }),
       ),
     );

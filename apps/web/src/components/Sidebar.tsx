@@ -9,12 +9,13 @@ import {
   SearchIcon,
   SettingsIcon,
   SquarePenIcon,
+  EyeIcon,
   TerminalIcon,
   TriangleAlertIcon,
 } from "lucide-react";
 import { ProjectFavicon } from "./ProjectFavicon";
 import { autoAnimate } from "@formkit/auto-animate";
-import React, { useCallback, useEffect, memo, useMemo, useRef, useState } from "react";
+import React, { useCallback, useContext, useEffect, memo, useMemo, useRef, useState, createContext } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
   DndContext,
@@ -144,6 +145,7 @@ import { useSettings, useUpdateSettings } from "~/hooks/useSettings";
 import { useServerKeybindings } from "../rpc/serverState";
 import { deriveLogicalProjectKey } from "../logicalProject";
 import {
+  readEnvironmentConnection,
   useSavedEnvironmentRegistryStore,
   useSavedEnvironmentRuntimeStore,
 } from "../environments/runtime";
@@ -163,6 +165,65 @@ const SIDEBAR_LIST_ANIMATION_OPTIONS = {
   easing: "ease-out",
 } as const;
 const EMPTY_THREAD_JUMP_LABELS = new Map<string, string>();
+
+const EMPTY_WATCHED_SET = new Set<string>();
+const PrWatchedThreadIdsContext = createContext<ReadonlySet<string>>(EMPTY_WATCHED_SET);
+
+/** Subscribe to PR watch status across all known environments and return a set of watched thread IDs. */
+function usePrWatchedThreadIds(environmentIds: readonly string[]): ReadonlySet<string> {
+  const [watchedIds, setWatchedIds] = useState<ReadonlySet<string>>(EMPTY_WATCHED_SET);
+
+  useEffect(() => {
+    if (environmentIds.length === 0) return;
+
+    // Maintain a mutable working set and a per-environment snapshot so we can
+    // correctly rebuild on snapshot/update/remove events without losing state
+    // from other environments.
+    const perEnv = new Map<string, Set<string>>();
+    const unsubscribes: Array<() => void> = [];
+
+    for (const envId of environmentIds) {
+      const connection = readEnvironmentConnection(envId as EnvironmentId);
+      if (!connection) continue;
+
+      perEnv.set(envId, new Set());
+
+      const unsub = connection.client.git.onPrWatchStatus((event) => {
+        if (event._tag === "snapshot") {
+          const envSet = new Set<string>();
+          for (const w of event.watchers) {
+            if (w.enabled) envSet.add(w.threadId);
+          }
+          perEnv.set(envId, envSet);
+        } else if (event._tag === "updated") {
+          const envSet = perEnv.get(envId) ?? new Set();
+          if (event.watcher.enabled) {
+            envSet.add(event.watcher.threadId);
+          } else {
+            envSet.delete(event.watcher.threadId);
+          }
+          perEnv.set(envId, envSet);
+        } else if (event._tag === "removed") {
+          perEnv.get(envId)?.delete(event.threadId);
+        }
+
+        // Rebuild the merged set
+        const merged = new Set<string>();
+        for (const envSet of perEnv.values()) {
+          for (const id of envSet) merged.add(id);
+        }
+        setWatchedIds(merged);
+      });
+      unsubscribes.push(unsub);
+    }
+
+    return () => {
+      for (const unsub of unsubscribes) unsub();
+    };
+  }, [environmentIds.join(",")]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  return watchedIds;
+}
 
 function threadJumpLabelMapsEqual(
   left: ReadonlyMap<string, string>,
@@ -390,8 +451,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     openPrLink,
     thread,
   } = props;
+  const prWatchedThreadIds = useContext(PrWatchedThreadIdsContext);
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const threadKey = scopedThreadKey(threadRef);
+  const isPrWatched = prWatchedThreadIds.has(thread.id);
   const lastVisitedAt = useUiStateStore((state) => state.threadLastVisitedAtById[threadKey]);
   const isSelected = useThreadSelectionStore((state) => state.selectedThreadKeys.has(threadKey));
   const hasSelection = useThreadSelectionStore((state) => state.selectedThreadKeys.size > 0);
@@ -648,6 +711,9 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
             />
           ) : (
             <span className="min-w-0 flex-1 truncate text-xs">{thread.title}</span>
+          )}
+          {isPrWatched && (
+            <EyeIcon className="size-3 shrink-0 text-muted-foreground/60" aria-label="PR watching enabled" />
           )}
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
@@ -1960,7 +2026,7 @@ const SidebarChromeHeader = memo(function SidebarChromeHeader({
               <span className="truncate text-sm font-medium tracking-tight text-muted-foreground">
                 Code
               </span>
-              <span className="rounded-full bg-muted/50 px-1.5 py-0.5 text-[8px] font-medium uppercase tracking-[0.18em] text-muted-foreground/60">
+              <span className="rounded-full bg-red-500/20 px-1.5 py-0.5 text-[8px] font-medium uppercase tracking-[0.18em] text-red-500">
                 {APP_STAGE_LABEL}
               </span>
             </Link>
@@ -2398,6 +2464,11 @@ export default function Sidebar() {
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const savedEnvironmentRegistry = useSavedEnvironmentRegistryStore((s) => s.byId);
   const savedEnvironmentRuntimeById = useSavedEnvironmentRuntimeStore((s) => s.byId);
+  const knownEnvironmentIds = useMemo(
+    () => Object.keys(savedEnvironmentRuntimeById),
+    [savedEnvironmentRuntimeById],
+  );
+  const prWatchedThreadIds = usePrWatchedThreadIds(knownEnvironmentIds);
   const orderedProjects = useMemo(() => {
     return orderItemsByPreferredIds({
       items: projects,
@@ -3155,7 +3226,7 @@ export default function Sidebar() {
   }, []);
 
   return (
-    <>
+    <PrWatchedThreadIdsContext.Provider value={prWatchedThreadIds}>
       <SidebarChromeHeader isElectron={isElectron} />
 
       {isOnSettings ? (
@@ -3215,6 +3286,6 @@ export default function Sidebar() {
           <SidebarChromeFooter />
         </>
       )}
-    </>
+    </PrWatchedThreadIdsContext.Provider>
   );
 }

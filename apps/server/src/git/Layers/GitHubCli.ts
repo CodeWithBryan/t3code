@@ -1,8 +1,13 @@
 import { Effect, Layer, Result, Schema, SchemaIssue } from "effect";
-import { TrimmedNonEmptyString } from "@t3tools/contracts";
+import {
+  TrimmedNonEmptyString,
+  GitHubCliError,
+  type PrIssueComment,
+  type PrReview,
+  type PrReviewComment,
+} from "@t3tools/contracts";
 
 import { runProcess } from "../../processRunner";
-import { GitHubCliError } from "@t3tools/contracts";
 import {
   GitHubCli,
   type GitHubRepositoryCloneUrls,
@@ -231,6 +236,73 @@ const makeGitHubCli = Effect.sync(() => {
       execute({
         cwd: input.cwd,
         args: ["pr", "checkout", input.reference, ...(input.force ? ["--force"] : [])],
+      }).pipe(Effect.asVoid),
+    listPrReviewComments: (input) =>
+      execute({
+        cwd: input.cwd,
+        args: [
+          "api",
+          `/repos/${input.owner}/${input.repo}/pulls/${input.prNumber}/comments`,
+          "--paginate",
+        ],
+      }).pipe(
+        Effect.map((result) => JSON.parse(result.stdout) as ReadonlyArray<PrReviewComment>),
+      ),
+    listPrReviews: (input) =>
+      execute({
+        cwd: input.cwd,
+        args: [
+          "api",
+          `/repos/${input.owner}/${input.repo}/pulls/${input.prNumber}/reviews`,
+          "--paginate",
+        ],
+      }).pipe(
+        Effect.map((result) => JSON.parse(result.stdout) as ReadonlyArray<PrReview>),
+      ),
+    listPrIssueComments: (input) =>
+      execute({
+        cwd: input.cwd,
+        args: [
+          "api",
+          `/repos/${input.owner}/${input.repo}/issues/${input.prNumber}/comments`,
+          "--paginate",
+        ],
+      }).pipe(
+        Effect.map((result) => JSON.parse(result.stdout) as ReadonlyArray<PrIssueComment>),
+      ),
+    replyToReviewComment: (input) =>
+      execute({
+        cwd: input.cwd,
+        args: [
+          "api",
+          `/repos/${input.owner}/${input.repo}/pulls/${input.prNumber}/comments/${input.commentId}/replies`,
+          "-f",
+          `body=${input.body}`,
+          "-X",
+          "POST",
+        ],
+      }).pipe(Effect.asVoid),
+    createPrComment: (input) =>
+      execute({
+        cwd: input.cwd,
+        args: [
+          "api",
+          `/repos/${input.owner}/${input.repo}/issues/${input.prNumber}/comments`,
+          "-f",
+          `body=${input.body}`,
+          "-X",
+          "POST",
+        ],
+      }).pipe(Effect.asVoid),
+    resolveReviewThread: (input) =>
+      execute({
+        cwd: input.cwd,
+        args: [
+          "api",
+          "graphql",
+          "-f",
+          `query=mutation { resolveReviewThread(input: { threadId: "${input.threadNodeId}" }) { thread { isResolved } } }`,
+        ],
       }).pipe(Effect.asVoid),
   } satisfies GitHubCliShape;
 
