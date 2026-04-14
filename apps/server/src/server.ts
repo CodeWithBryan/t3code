@@ -130,7 +130,12 @@ const ReactorLayerLive = Layer.empty.pipe(
   Layer.provideMerge(ProviderCommandReactorLive),
   Layer.provideMerge(CheckpointReactorLive),
   Layer.provideMerge(PrCommentWatcherLive),
-  Layer.provideMerge(PrResponseReactorLive),
+  Layer.provideMerge(
+    PrResponseReactorLive.pipe(
+      Layer.provide(PrCommentWatcherLive),
+      Layer.provide(ProviderRuntimeIngestionLive),
+    ),
+  ),
   Layer.provideMerge(RuntimeReceiptBusLive),
 );
 
@@ -168,9 +173,10 @@ const ProviderLayerLive = Layer.unwrap(
   }),
 );
 
-const PersistenceLayerLive = Layer.empty.pipe(
-  Layer.provideMerge(SqlitePersistenceLayerLive),
-  Layer.provideMerge(ProjectionPrWatcherRepositoryLive),
+const PersistenceLayerLive = SqlitePersistenceLayerLive.pipe(
+  Layer.provideMerge(
+    ProjectionPrWatcherRepositoryLive.pipe(Layer.provide(SqlitePersistenceLayerLive)),
+  ),
 );
 
 const GitManagerLayerLive = GitManagerLive.pipe(

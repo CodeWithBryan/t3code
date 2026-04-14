@@ -65,6 +65,8 @@ import {
   type OrchestrationRuntimeReceipt,
 } from "../src/orchestration/Services/RuntimeReceiptBus.ts";
 
+import { PrCommentWatcher, type PrCommentWatcherShape } from "../src/orchestration/Services/PrCommentWatcher.ts";
+import { PrResponseReactor, type PrResponseReactorShape } from "../src/orchestration/Services/PrResponseReactor.ts";
 import {
   makeTestProviderAdapterHarness,
   type TestProviderAdapterHarness,
@@ -347,10 +349,27 @@ export const makeOrchestrationIntegrationHarness = (
       ),
       Layer.provideMerge(WorkspacePathsLive),
     );
+    const prCommentWatcherLayer = Layer.succeed(PrCommentWatcher, {
+      start: () => Effect.void,
+      drain: Effect.void,
+      watchThread: () => Effect.void,
+      unwatchThread: () => Effect.void,
+      getWatchedThreads: () => Effect.succeed([]),
+      streamStatus: Stream.empty,
+      getTurnContextByThreadId: () => undefined,
+      clearTurnContextByThreadId: () => {},
+      markTurnComplete: () => Effect.void,
+    } as PrCommentWatcherShape);
+    const prResponseReactorLayer = Layer.succeed(PrResponseReactor, {
+      start: () => Effect.void,
+      drain: Effect.void,
+    } as PrResponseReactorShape);
     const orchestrationReactorLayer = OrchestrationReactorLive.pipe(
       Layer.provideMerge(runtimeIngestionLayer),
       Layer.provideMerge(providerCommandReactorLayer),
       Layer.provideMerge(checkpointReactorLayer),
+      Layer.provideMerge(prCommentWatcherLayer),
+      Layer.provideMerge(prResponseReactorLayer),
     );
     const layer = Layer.empty.pipe(
       Layer.provideMerge(runtimeServicesLayer),
