@@ -27,16 +27,16 @@ export const PrWatchToggle = memo(function PrWatchToggle({
             type="button"
             onClick={handleToggle}
             className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs cursor-pointer outline-hidden hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring ${isWatching ? "text-green-400" : "text-muted-foreground opacity-60"}`}
-          />
+          >
+            {isWatching ? (
+              <EyeIcon className="size-3.5" />
+            ) : (
+              <EyeOffIcon className="size-3.5" />
+            )}
+            <span>PR #{prNumber}</span>
+          </button>
         }
-      >
-        {isWatching ? (
-          <EyeIcon className="size-3.5" />
-        ) : (
-          <EyeOffIcon className="size-3.5" />
-        )}
-        <span>PR #{prNumber}</span>
-      </TooltipTrigger>
+      />
       <TooltipPopup>
         {isWatching
           ? "PR comment monitoring active. Click to disable."
